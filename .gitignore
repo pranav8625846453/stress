@@ -32,6 +32,8 @@ venv/
 *.h5
 *.pt
 *.pth
+!backend/models/stress_model.pkl
+!backend/models/stress_score_model.pkl
 
 # OS files
 .DS_Store
