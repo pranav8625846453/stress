@@ -2,15 +2,35 @@ import os
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 import json
+from dotenv import load_dotenv
 
+load_dotenv()
+
+import pandas as pd
 import streamlit as st
 
 
 API_URL = os.getenv("STRESS_API_URL", "http://127.0.0.1:8000/predict")
+API_ROOT_URL = API_URL.rsplit("/", 1)[0]
+EXPLAIN_URL = os.getenv("STRESS_EXPLAIN_URL", f"{API_ROOT_URL}/explain")
+
+
+def post_json(url, payload):
+    request = Request(
+        url,
+        data=json.dumps(payload).encode("utf-8"),
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    with urlopen(request, timeout=15) as response:
+        result = json.loads(response.read().decode("utf-8"))
+    if not isinstance(result, dict):
+        raise ValueError("The API response must be a JSON object.")
+    return result
 
 st.set_page_config(
     page_title="StressGuard",
-    page_icon=":brain:",
+    page_icon=":material/psychology:",
     layout="wide",
 )
 
@@ -184,7 +204,7 @@ with st.form("stress_form"):
 
     submitted = st.form_submit_button(
         "Predict stress level",
-        use_container_width=True,
+        width="stretch",
         type="primary",
     )
 
@@ -221,16 +241,8 @@ if submitted:
     }
 
     try:
-        request = Request(
-            API_URL,
-            data=json.dumps(payload).encode("utf-8"),
-            headers={"Content-Type": "application/json"},
-            method="POST",
-        )
-        with urlopen(request, timeout=15) as response:
-            result = json.loads(response.read().decode("utf-8"))
-
-        level = str(result.get("stress_level", "Unknown"))
+        result = post_json(API_URL, payload)
+        level = str(result["stress_level"])
         stress_score = float(result["stress_score"])
         color = {
             "Low": "#15803d",
@@ -246,10 +258,79 @@ if submitted:
         st.metric("Predicted stress score", f"{stress_score:.1f} / 100")
     except HTTPError as exc:
         st.error(f"The prediction API returned HTTP {exc.code}: {exc.reason}")
-    except URLError as exc:
+    except URLError:
         st.error(
             "Cannot reach the prediction API. Start it with "
-            "`uvicorn main:app --reload` and keep it running."
+            "`uvicorn main:app --reload` from the backend directory."
         )
-    except (json.JSONDecodeError, TimeoutError) as exc:
+    except (KeyError, json.JSONDecodeError, TimeoutError, TypeError, ValueError) as exc:
         st.error(f"The prediction API response was invalid: {exc}")
+    else:
+        try:
+            explanation = post_json(EXPLAIN_URL, payload)
+            contributions = pd.DataFrame(explanation["contributions"])
+            required_columns = {"feature", "shap_value", "impact"}
+            if not required_columns.issubset(contributions.columns):
+                raise ValueError(
+                    "The explanation response is missing feature contribution data."
+                )
+            if contributions.empty:
+                raise ValueError("The explanation response contains no contributions.")
+
+            top_contributions = contributions.head(10)
+            chart_data = (
+                top_contributions[["feature", "shap_value"]]
+                .sort_values("shap_value")
+                .reset_index(drop=True)
+            )
+            with st.container(border=True):
+                st.subheader("Why this prediction?")
+                st.caption(
+                    "Positive SHAP values support the predicted category; "
+                    "negative values push away from it."
+                )
+                st.echarts_chart(
+                    {
+                        "dataset": {"source": chart_data},
+                        "tooltip": {"trigger": "axis", "axisPointer": {"type": "shadow"}},
+                        "grid": {"left": "24%", "right": "8%", "top": "4%", "bottom": "8%"},
+                        "xAxis": {"type": "value", "name": "SHAP value"},
+                        "yAxis": {"type": "category", "inverse": True},
+                        "series": [
+                            {
+                                "type": "bar",
+                                "encode": {"x": "shap_value", "y": "feature"},
+                                "itemStyle": {"color": "#0f766e"},
+                            }
+                        ],
+                    },
+                    height=360,
+                    alt=f"Top feature contributions for the predicted {level} stress category",
+                )
+                st.dataframe(
+                    top_contributions,
+                    hide_index=True,
+                    alt="Top stress prediction features with signed SHAP values and impacts",
+                )
+        except HTTPError as exc:
+            st.warning(
+                f"The prediction succeeded, but the explanation API returned "
+                f"HTTP {exc.code}: {exc.reason}",
+                title="Explanation unavailable",
+            )
+        except URLError:
+            st.warning(
+                "The prediction succeeded, but the explanation API could not be reached.",
+                title="Explanation unavailable",
+            )
+        except (
+            KeyError,
+            json.JSONDecodeError,
+            TimeoutError,
+            TypeError,
+            ValueError,
+        ) as exc:
+            st.warning(
+                f"The prediction succeeded, but the explanation response was invalid: {exc}",
+                title="Explanation unavailable",
+            )
